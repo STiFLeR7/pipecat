@@ -1341,21 +1341,25 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.cancel_task(self._realtime_handoff_flush_task)
         self._realtime_handoff_flush_task = None
 
-    async def _realtime_handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Pass appended messages on, so the realtime service can take them in straight away.
+    async def _realtime_handle_context_edit(
+        self, frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        """Pass a context edit on, so the realtime service can take it in straight away.
 
-        In a cascade pipeline, the user aggregator handles an appended message:
-        it adds it to the context and triggers an LLM run. In a realtime
-        pipeline, it passes the append on. The realtime service takes the
-        messages into its session straight away, and the assistant aggregator
-        adds them to the context and decides when the model should answer
-        them, waiting for the bot and the user to stop talking. (The paths
-        differ because a cascade LLM only reads new messages when it runs,
-        while a realtime service takes them in without answering, so they're
-        already in its session for whatever it answers next.)
+        In a cascade pipeline, the user aggregator handles an
+        ``LLMMessagesAppendFrame``, an ``LLMMessagesUpdateFrame`` or an
+        ``LLMMessagesTransformFrame``: it changes the context and triggers an
+        LLM run. In a realtime pipeline, it passes the frame on. The realtime
+        service takes the change into its session straight away, and the
+        assistant aggregator records it in the context and decides when the
+        model should answer it, waiting for the bot and the user to stop
+        talking. (The paths differ because a cascade LLM only reads the
+        context when it runs, while a realtime service takes a change in
+        without answering, so it's already in its session for whatever it
+        answers next.)
 
         :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
-        explains why the service takes the messages from the frame, not from
+        explains why the service takes the change from the frame, not from
         the context.
         """
         await self.push_frame(frame)
@@ -1429,18 +1433,24 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
         if self._realtime_service_mode:
-            await self._realtime_handle_messages_append(frame)
+            await self._realtime_handle_context_edit(frame)
             return
         self.add_messages(frame.messages)
         if frame.run_llm:
             await self.push_context_frame()
 
     async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
+        if self._realtime_service_mode:
+            await self._realtime_handle_context_edit(frame)
+            return
         self.set_messages(frame.messages)
         if frame.run_llm:
             await self.push_context_frame()
 
     async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
+        if self._realtime_service_mode:
+            await self._realtime_handle_context_edit(frame)
+            return
         self.transform_messages(frame.transform)
         if frame.run_llm:
             await self.push_context_frame()
@@ -2231,29 +2241,48 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self.push_context_frame(FrameDirection.UPSTREAM)
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
-        # An LLMMessagesAppendFrame with run_llm=True is treated as a
-        # FunctionCallResultFrame with run_llm=True is: held while the bot
-        # speaks, owed while the user speaks, and bundled with the appends and
-        # results queued behind it. Run at once, a message appended
-        # mid-sentence runs the model on a context that lacks the answer in
-        # progress, and the model answers it again.
-        self.add_messages(frame.messages)
-        if frame.run_llm:
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self.add_messages(frame.messages)
+        await self._push_context_when_its_turn(frame.run_llm)
+
+    async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self.set_messages(frame.messages)
+        await self._push_context_for_messages_change(frame.run_llm)
+
+    async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self.transform_messages(frame.transform)
+        await self._push_context_for_messages_change(frame.run_llm)
+
+    async def _push_context_for_messages_change(self, run_llm: bool | None):
+        """Push a context frame for an update or transform that asks to run the LLM."""
+        if self._realtime_service_mode:
+            await self._push_context_when_its_turn(run_llm)
+        elif run_llm:
+            await self.push_context_frame(FrameDirection.UPSTREAM)
+
+    async def _push_context_when_its_turn(self, run_llm: bool | None):
+        """Push a context frame for a context edit once the bot and the user are done talking.
+
+        An edit with run_llm=True is treated as a FunctionCallResultFrame with
+        run_llm=True is: held while the bot speaks, owed while the user
+        speaks, and bundled with the edits and results queued behind it. Run
+        at once, a message appended mid-sentence runs the model on a context
+        that lacks the answer in progress, and the model answers it again.
+        """
+        if run_llm:
             self._context_push_owed = True
         if self._context_push_owed and not self._user_speaking:
             await self._maybe_push_context()
         elif self._context_push_owed:
             logger.debug(f"{self}: User is speaking — context frame push owed until the turn ends.")
-
-    async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
-        self.set_messages(frame.messages)
-        if frame.run_llm:
-            await self.push_context_frame(FrameDirection.UPSTREAM)
-
-    async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
-        self.transform_messages(frame.transform)
-        if frame.run_llm:
-            await self.push_context_frame(FrameDirection.UPSTREAM)
 
     async def _handle_interruptions(self, frame: InterruptionFrame):
         # The output transport sends a BotStoppedSpeakingFrame right after the
@@ -2423,6 +2452,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context_updated_tasks.add(task)
             task.add_done_callback(self._context_updated_task_finished)
 
+    def _has_queued_context_push(self) -> bool:
+        """Report whether a queued frame's handler makes a context push that is owed."""
+        if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
+            LLMMessagesAppendFrame
+        ):
+            return True
+        # In a cascade pipeline, an update or a transform pushes only for itself.
+        return bool(self._realtime_service_mode) and (
+            self.has_queued_frame(LLMMessagesUpdateFrame)
+            or self.has_queued_frame(LLMMessagesTransformFrame)
+        )
+
     async def _maybe_push_context(self) -> None:
         """Decide whether to push a context frame after a function call settles or a message is appended.
 
@@ -2434,16 +2475,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
         results from ``FunctionCallResultFrame`` directly — so the same push
         is load-bearing for both modes.
         """
-        if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
-            LLMMessagesAppendFrame
-        ):
-            # Another result or append is already queued. Defer the context push
+        if self._has_queued_context_push():
+            # Another result or context edit is already queued. Defer the context push
             # to bundle them all into a single LLM call instead of triggering one
             # inference pass per frame. The push is owed until it happens, so the last
             # frame in the queue makes it whether or not that frame asks to run —
             # a burst can end with an intermediate result, or an
             # LLMMessagesAppendFrame with run_llm=False, that doesn't.
-            logger.debug(f"{self}: More results or appends queued — deferring context frame push.")
+            logger.debug(f"{self}: More results or edits queued — deferring context frame push.")
         elif self._bot_speaking:
             # Defer the context frame push until the bot finishes speaking. If multiple
             # function call results arrive while the bot is speaking, they all accumulate
@@ -2970,10 +3009,11 @@ class LLMContextAggregatorPair:
                 become trailing — driven by the content stream itself
                 (transcripts, ``LLMFullResponseStartFrame``) rather than turn
                 frames — turn-end strategies stop waiting for transcripts, and
-                an ``LLMMessagesAppendFrame`` goes on to the service, which
-                takes its messages into its session, and to the assistant
-                aggregator, which adds them to the context and decides when
-                the model answers them.
+                an ``LLMMessagesAppendFrame``, ``LLMMessagesUpdateFrame`` or
+                ``LLMMessagesTransformFrame`` goes on to the service, which
+                takes its change into its session, and to the assistant
+                aggregator, which records it in the context and decides when
+                the model answers it.
                 ``None`` (the default) auto-configures: the mode turns on when a
                 realtime service announces itself via service metadata, and
                 stays off otherwise. ``True`` / ``False`` force it on or off

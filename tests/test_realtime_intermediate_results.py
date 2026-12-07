@@ -30,6 +30,8 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -254,6 +256,36 @@ class TestOpenAIRealtimeIntermediateResults(
 
         (item,) = self._items()
         self.assertEqual(item.role, "user")
+
+    async def test_an_append_before_the_conversation_is_set_up_still_carries_a_patch(self):
+        self.service._llm_needs_conversation_setup = True
+        frame = _append()
+
+        await self.service._handle_messages_append(frame)
+
+        self.assertEqual(self._items(), [])
+        self.assertEqual(frame.realtime_patch.appends, frame.messages)
+
+    async def test_an_update_carries_a_patch_and_sends_nothing(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        self.service._context.add_message(question)
+        fresh = {"role": "developer", "content": "Start over."}
+        frame = LLMMessagesUpdateFrame(messages=[fresh])
+
+        await self.service._handle_messages_update(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._sent(), [])
+
+    async def test_a_transform_carries_a_patch_and_sends_nothing(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        self.service._context.add_message(question)
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [])
+
+        await self.service._handle_messages_transform(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._sent(), [])
 
 
 class TestGrokRealtimeIntermediateResults(

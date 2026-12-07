@@ -8,15 +8,23 @@
 
 from __future__ import annotations
 
+import copy
 from typing import cast
 
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMSpecificMessage,
+)
+from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.base_object import BaseObject
 
@@ -65,13 +73,46 @@ class RealtimeContextSync(BaseObject):
     How a service uses this class: the service creates one and hands it each
     frame that changes the conversation, as the frame passes:
 
-    - ``LLMContextFrame`` and ``LLMMessagesAppendFrame``, from
+    - ``LLMContextFrame``, ``LLMMessagesAppendFrame``,
+      ``LLMMessagesUpdateFrame`` and ``LLMMessagesTransformFrame``, from
       ``process_frame``.
     - Its own ``FunctionCallResultFrame`` and ``FunctionCallCancelFrame``
       travelling downstream, from ``push_frame``.
 
     The service then passes the frame on. The assistant aggregator records
     the change in the ``LLMContext`` and decides when the model answers it.
+
+    How the ``LLMContext`` catches up: for an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame``, this class
+    works out which messages the frame removes and adds, and puts that on the
+    frame as an
+    :class:`~pipecat.processors.aggregators.llm_context_realtime_patch.LLMContextRealtimePatch`.
+    The assistant aggregator applies the patch when the frame reaches it.
+    Until then the ``LLMContext`` is behind, so this class works out each
+    change from the ``LLMContext`` plus the patches the context has yet to
+    apply. Each change then acts on the result of the changes before it, as
+    it does in a cascade pipeline. For example, with the context at
+    ``[A, B]`` and the bot in the middle of a reply ``R``:
+
+    - An update to ``[X]`` passes the service. Its patch removes ``A`` and
+      ``B`` and adds ``X``.
+    - An update to ``[Y]`` passes next. This class works it out from ``[X]``,
+      so its patch removes ``X`` and adds ``Y``.
+    - The bot finishes, and the assistant aggregator records ``R`` and then
+      applies both patches. The context ends as ``[Y, R]``.
+
+    A frame that carries a patch can't be dropped by an interruption: the
+    conversation already has its change, and the ``LLMContext`` still needs
+    it. This class handles such a frame once. A frame pushed upstream from
+    after the service passes the service on its way up and again when the
+    user aggregator sends it back down, and its patch says it has already
+    been handled.
+
+    A transform runs on a copy of the messages. That lets this class see a
+    message the transform changed in place, and keeps the ``LLMContext`` as
+    it is until the assistant aggregator applies the patch. So a transform
+    that picks out a message by checking for a particular object won't find
+    it, and each transform copies every message once.
 
     When the model answers a change: delivering a change and asking for a
     response to it are separate steps. This class delivers the change right
@@ -95,8 +136,9 @@ class RealtimeContextSync(BaseObject):
     provider's conversation. It leaves the provider-specific part, the actual
     sending, to the service, which it asks to act through the events below.
     The service's handler finishes before the frame travels on. The service
-    checks that its session can take a change before it hands the frame over,
-    so this class treats every frame it receives as delivered.
+    hands over every frame it sees, whatever state its session is in, and its
+    handler sends what the session can take. A session that isn't set up yet
+    starts from the ``LLMContext``, which holds the change by then.
 
     Events triggered:
 
@@ -133,6 +175,9 @@ class RealtimeContextSync(BaseObject):
         # cancellation for.
         self._settled_function_calls: set[str] = set()
         self._awaiting_response = False
+        # The patches this class put on frames that the context has yet to
+        # apply, oldest first.
+        self._unapplied_patches: list[LLMContextRealtimePatch] = []
         self._register_event_handler("on_seed_session", sync=True)
         self._register_event_handler("on_add_messages", sync=True)
         self._register_event_handler("on_send_function_call_result", sync=True)
@@ -192,7 +237,42 @@ class RealtimeContextSync(BaseObject):
         Args:
             frame: The append passing through the service.
         """
+        if frame.realtime_patch is not None:
+            # Handled on an earlier pass through the service.
+            return
+        self._attach_patch(frame, LLMContextRealtimePatch(appends=frame.messages))
         await self._call_event_handler("on_add_messages", frame.messages, frame.run_llm)
+        self._awaiting_response = True
+
+    async def handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+        """Work out which messages an update removes and adds, for the context to apply.
+
+        Before the first context frame arrives there is no conversation to
+        work the change out from, and the frame travels on without a patch.
+
+        Args:
+            frame: The update passing through the service.
+        """
+        if frame.realtime_patch is not None or self._context is None:
+            return
+        messages = self._current_messages(self._context)
+        self._attach_patch(frame, LLMContextRealtimePatch.resolve(messages, frame.messages))
+        self._awaiting_response = True
+
+    async def handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+        """Work out which messages a transform removes and adds, for the context to apply.
+
+        Before the first context frame arrives there is no conversation to
+        work the change out from, and the frame travels on without a patch.
+
+        Args:
+            frame: The transform passing through the service.
+        """
+        if frame.realtime_patch is not None or self._context is None:
+            return
+        messages = self._current_messages(self._context)
+        new_messages = frame.transform(copy.deepcopy(messages))
+        self._attach_patch(frame, LLMContextRealtimePatch.resolve(messages, new_messages))
         self._awaiting_response = True
 
     async def handle_function_call_result(self, frame: FunctionCallResultFrame):
@@ -259,6 +339,29 @@ class RealtimeContextSync(BaseObject):
                         cast(str | None, message.get("content")),
                         send=send_new_results,
                     )
+
+    def _attach_patch(
+        self,
+        frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame,
+        patch: LLMContextRealtimePatch,
+    ):
+        frame.realtime_patch = patch
+        # The frame has to reach the assistant aggregator, or the context
+        # never gets the change.
+        frame.interruptible = False
+        self._unapplied_patches.append(patch)
+
+    def _current_messages(self, context: LLMContext) -> list[LLMContextMessage]:
+        """List the conversation's messages: the context's, with the patches it has yet to apply."""
+        self._unapplied_patches = [
+            patch
+            for patch in self._unapplied_patches
+            if not context.has_applied_realtime_patch(patch)
+        ]
+        messages = list(context.get_messages())
+        for patch in self._unapplied_patches:
+            patch.apply(messages)
+        return messages
 
     async def _settle_function_call(self, tool_call_id: str, result: str | None, *, send: bool):
         if tool_call_id in self._settled_function_calls:
