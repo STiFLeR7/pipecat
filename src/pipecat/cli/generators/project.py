@@ -511,6 +511,7 @@ class ProjectGenerator:
         context = {
             "project_name": self.config.project_name,
             "enable_krisp": self.config.enable_krisp,
+            "min_agents": self.config.min_agents,
         }
 
         content = template.render(**context)
