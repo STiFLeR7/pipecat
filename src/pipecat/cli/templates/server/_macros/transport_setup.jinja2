@@ -4,8 +4,8 @@ Emits the create_transport() call. create_transport builds whichever transport t
 runner arguments name, each with audio in and out; the keyword arguments add the
 settings every transport shares, with video settings only when a transport that
 carries video is selected. Shared by the unified bot() path (cascade and
-realtime) and the local-testing fallback of the Daily PSTN / Twilio + Daily SIP
-scenarios.
+realtime) and the local-testing fallback of the Daily PSTN dial-out
+scenario.
 #}
 {% macro transport_params(transports, enable_krisp, enable_eval, video_input, video_output) %}
 {% set video_in = video_input and ['daily', 'daily_pstn_dialin', 'livekit', 'smallwebrtc'] | select('in', transports) | list %}
